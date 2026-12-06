@@ -2,7 +2,7 @@ name: Build and Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -23,11 +23,419 @@ jobs:
         with:
           gradle-version: 9.2.1
 
+      - name: Generate project files
+        run: |
+          mkdir -p "$(dirname 'build.gradle')"
+          cat > 'build.gradle' <<'PCEOF'
+          plugins {
+              id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+          }
+          version = project.mod_version
+          base { archivesName = 'privateclient' }
+          repositories { }
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": project.version }
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21 }
+          java { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
+          PCEOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'PCEOF'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.4
+          loader_version=0.18.4
+          loom_version=1.14-SNAPSHOT
+          fabric_version=0.141.1+1.21.11
+          mod_version=1.0.0
+          PCEOF
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'PCEOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/ClickScreen.java')"
+          cat > 'src/main/java/dev/priv/client/ClickScreen.java' <<'PCEOF'
+          package dev.priv.client;
+
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.text.Text;
+
+          public class ClickScreen extends Screen {
+              public ClickScreen() { super(Text.literal("PrivateClient")); }
+
+              private static Text label(Module m) {
+                  return Text.literal(m.name + ": " + (m.enabled ? "ON" : "OFF"));
+              }
+
+              @Override
+              protected void init() {
+                  int x = width / 2 - 70, y = height / 2 - ModuleManager.MODULES.size() * 12;
+                  for (Module m : ModuleManager.MODULES) {
+                      addDrawableChild(ButtonWidget.builder(label(m), b -> {
+                          m.toggle();
+                          b.setMessage(label(m));
+                      }).dimensions(x, y, 140, 20).build());
+                      y += 24;
+                  }
+              }
+
+              @Override
+              public boolean shouldPause() { return false; }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/Module.java')"
+          cat > 'src/main/java/dev/priv/client/Module.java' <<'PCEOF'
+          package dev.priv.client;
+
+          import net.minecraft.client.MinecraftClient;
+
+          public abstract class Module {
+              public final String name;
+              public boolean enabled;
+              protected final MinecraftClient mc = MinecraftClient.getInstance();
+
+              protected Module(String name) { this.name = name; }
+              public void toggle() { enabled = !enabled; if (enabled) onEnable(); else onDisable(); }
+              public void onEnable() {}
+              public void onDisable() {}
+              public void onTick() {}
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/ModuleManager.java')"
+          cat > 'src/main/java/dev/priv/client/ModuleManager.java' <<'PCEOF'
+          package dev.priv.client;
+
+          import dev.priv.client.modules.*;
+          import java.util.List;
+
+          public class ModuleManager {
+              public static final List<Module> MODULES = List.of(
+                  new Sprint(), new Velocity(), new KillAura(), new TriggerBot(),
+                  new AutoCrystal(), new AutoTotem()
+              );
+
+              @SuppressWarnings("unchecked")
+              public static <T extends Module> T get(Class<T> c) {
+                  for (Module m : MODULES) if (c.isInstance(m)) return (T) m;
+                  throw new IllegalStateException(c.getName());
+              }
+
+              public static void tick() {
+                  if (net.minecraft.client.MinecraftClient.getInstance().player == null) return;
+                  for (Module m : MODULES) if (m.enabled) m.onTick();
+              }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/PrivateClient.java')"
+          cat > 'src/main/java/dev/priv/client/PrivateClient.java' <<'PCEOF'
+          package dev.priv.client;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.util.Identifier;
+          import org.lwjgl.glfw.GLFW;
+
+          public class PrivateClient implements ClientModInitializer {
+              private static KeyBinding guiKey;
+
+              @Override
+              public void onInitializeClient() {
+                  guiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                      "key.privateclient.gui", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT,
+                      KeyBinding.Category.create(Identifier.of("privateclient", "main"))));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      while (guiKey.wasPressed()) mc.setScreen(new ClickScreen());
+                      ModuleManager.tick();
+                  });
+
+                  // Active-module list (top right)
+                  HudRenderCallback.EVENT.register((ctx, tick) -> {
+                      MinecraftClient mc = MinecraftClient.getInstance();
+                      int y = 4, w = mc.getWindow().getScaledWidth();
+                      for (Module m : ModuleManager.MODULES) {
+                          if (!m.enabled) continue;
+                          ctx.drawTextWithShadow(mc.textRenderer, m.name,
+                              w - mc.textRenderer.getWidth(m.name) - 4, y, 0xFF55FFFF);
+                          y += 10;
+                      }
+                  });
+              }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/mixin/VelocityMixin.java')"
+          cat > 'src/main/java/dev/priv/client/mixin/VelocityMixin.java' <<'PCEOF'
+          package dev.priv.client.mixin;
+
+          import dev.priv.client.ModuleManager;
+          import dev.priv.client.modules.Velocity;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.ClientPlayNetworkHandler;
+          import net.minecraft.network.packet.s2c.play.EntityVelocityUpdateS2CPacket;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ClientPlayNetworkHandler.class)
+          public class VelocityMixin {
+              @Inject(method = "onEntityVelocityUpdate", at = @At("HEAD"), cancellable = true)
+              private void pc$velocity(EntityVelocityUpdateS2CPacket packet, CallbackInfo ci) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.player != null && packet.getEntityId() == mc.player.getId()
+                          && ModuleManager.get(Velocity.class).enabled) ci.cancel();
+              }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/modules/AutoCrystal.java')"
+          cat > 'src/main/java/dev/priv/client/modules/AutoCrystal.java' <<'PCEOF'
+          package dev.priv.client.modules;
+
+          import dev.priv.client.Module;
+          import net.minecraft.block.Blocks;
+          import net.minecraft.entity.decoration.EndCrystalEntity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.item.Items;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.math.BlockPos;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.Direction;
+          import net.minecraft.util.math.Vec3d;
+
+          /** Heuristic crystal aura: breaks crystals near a target, places on obsidian/bedrock. */
+          public class AutoCrystal extends Module {
+              public double targetRange = 8, placeRange = 4.5, breakRange = 4.5, minSelfDist = 3.0;
+              public int placeDelay = 2, breakDelay = 1;
+              private int pt, bt;
+
+              public AutoCrystal() { super("AutoCrystal"); }
+
+              private PlayerEntity target() {
+                  PlayerEntity best = null;
+                  for (PlayerEntity t : mc.world.getPlayers()) {
+                      if (t == mc.player || !t.isAlive()) continue;
+                      double d = mc.player.distanceTo(t);
+                      if (d <= targetRange && (best == null || d < mc.player.distanceTo(best))) best = t;
+                  }
+                  return best;
+              }
+
+              @Override public void onTick() {
+                  var p = mc.player;
+                  PlayerEntity t = target();
+                  if (t == null) return;
+                  if (bt > 0) bt--;
+                  if (pt > 0) pt--;
+
+                  // Break
+                  if (bt == 0) {
+                      Box area = p.getBoundingBox().expand(breakRange);
+                      for (EndCrystalEntity c : mc.world.getEntitiesByClass(EndCrystalEntity.class, area, e -> true)) {
+                          if (c.distanceTo(t) <= 6 && c.distanceTo(p) >= minSelfDist) {
+                              mc.interactionManager.attackEntity(p, c);
+                              p.swingHand(Hand.MAIN_HAND);
+                              bt = breakDelay;
+                              break;
+                          }
+                      }
+                  }
+
+                  // Place
+                  if (pt == 0) {
+                      int slot = -1;
+                      for (int i = 0; i < 9; i++)
+                          if (p.getInventory().getStack(i).isOf(Items.END_CRYSTAL)) { slot = i; break; }
+                      if (slot < 0) return;
+
+                      BlockPos origin = t.getBlockPos(), bestPos = null;
+                      double bestScore = -1e9;
+                      int r = (int) Math.ceil(placeRange);
+                      for (int x = -r; x <= r; x++) for (int y = -3; y <= 1; y++) for (int z = -r; z <= r; z++) {
+                          BlockPos b = origin.add(x, y, z);
+                          var s = mc.world.getBlockState(b);
+                          if (!(s.isOf(Blocks.OBSIDIAN) || s.isOf(Blocks.BEDROCK))) continue;
+                          if (!mc.world.isAir(b.up()) || !mc.world.isAir(b.up(2))) continue;
+                          Vec3d c = Vec3d.ofCenter(b).add(0, 1, 0);
+                          double self = p.getEyePos().distanceTo(c), tgt = t.getPos().distanceTo(c);
+                          if (self > placeRange || self < minSelfDist || tgt > 6) continue;
+                          if (!mc.world.getEntitiesByClass(EndCrystalEntity.class, new Box(b.up()), e -> true).isEmpty()) continue;
+                          double score = self - tgt; // far from me, close to target
+                          if (score > bestScore) { bestScore = score; bestPos = b; }
+                      }
+                      if (bestPos == null) return;
+                      p.getInventory().setSelectedSlot(slot);
+                      var hit = new BlockHitResult(Vec3d.ofCenter(bestPos).add(0, 0.5, 0), Direction.UP, bestPos, false);
+                      mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
+                      p.swingHand(Hand.MAIN_HAND);
+                      pt = placeDelay;
+                  }
+              }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/modules/AutoTotem.java')"
+          cat > 'src/main/java/dev/priv/client/modules/AutoTotem.java' <<'PCEOF'
+          package dev.priv.client.modules;
+
+          import dev.priv.client.Module;
+          import net.minecraft.item.Items;
+          import net.minecraft.screen.slot.SlotActionType;
+
+          public class AutoTotem extends Module {
+              public int healthThreshold = 20; // swap always by default; lower to only swap when hurt
+              private int cooldown;
+
+              public AutoTotem() { super("AutoTotem"); }
+
+              @Override public void onTick() {
+                  var p = mc.player;
+                  if (cooldown > 0) { cooldown--; return; }
+                  if (mc.currentScreen != null || p.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) return;
+                  if (p.getHealth() + p.getAbsorptionAmount() > healthThreshold) return;
+                  for (int i = 0; i < 36; i++) {
+                      if (p.getInventory().getStack(i).isOf(Items.TOTEM_OF_UNDYING)) {
+                          int slot = i < 9 ? i + 36 : i; // inventory index -> screen handler slot
+                          mc.interactionManager.clickSlot(p.playerScreenHandler.syncId, slot, 40,
+                              SlotActionType.SWAP, p);
+                          cooldown = 2;
+                          return;
+                      }
+                  }
+              }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/modules/KillAura.java')"
+          cat > 'src/main/java/dev/priv/client/modules/KillAura.java' <<'PCEOF'
+          package dev.priv.client.modules;
+
+          import dev.priv.client.Module;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.math.Vec3d;
+
+          public class KillAura extends Module {
+              public double range = 3.5;
+              public boolean rotate = true;
+
+              public KillAura() { super("KillAura"); }
+
+              @Override public void onTick() {
+                  var p = mc.player;
+                  if (mc.world == null || p.getAttackCooldownProgress(0.5f) < 1f) return;
+                  PlayerEntity best = null;
+                  for (PlayerEntity t : mc.world.getPlayers()) {
+                      if (t == p || !t.isAlive()) continue;
+                      double d = p.distanceTo(t);
+                      if (d <= range && (best == null || d < p.distanceTo(best))) best = t;
+                  }
+                  if (best == null) return;
+                  if (rotate) {
+                      Vec3d d = best.getEyePos().subtract(p.getEyePos());
+                      p.setYaw((float) Math.toDegrees(Math.atan2(d.z, d.x)) - 90f);
+                      p.setPitch((float) -Math.toDegrees(Math.atan2(d.y, Math.hypot(d.x, d.z))));
+                  }
+                  mc.interactionManager.attackEntity(p, best);
+                  p.swingHand(Hand.MAIN_HAND);
+              }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/modules/Sprint.java')"
+          cat > 'src/main/java/dev/priv/client/modules/Sprint.java' <<'PCEOF'
+          package dev.priv.client.modules;
+
+          import dev.priv.client.Module;
+
+          public class Sprint extends Module {
+              public Sprint() { super("Sprint"); }
+              @Override public void onTick() {
+                  var p = mc.player;
+                  if (p.forwardSpeed > 0 && !p.isSneaking() && !p.horizontalCollision) p.setSprinting(true);
+              }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/modules/TriggerBot.java')"
+          cat > 'src/main/java/dev/priv/client/modules/TriggerBot.java' <<'PCEOF'
+          package dev.priv.client.modules;
+
+          import dev.priv.client.Module;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.util.Hand;
+
+          public class TriggerBot extends Module {
+              public TriggerBot() { super("TriggerBot"); }
+              @Override public void onTick() {
+                  var p = mc.player;
+                  if (mc.targetedEntity instanceof PlayerEntity t && t != p
+                          && p.getAttackCooldownProgress(0.5f) >= 1f) {
+                      mc.interactionManager.attackEntity(p, t);
+                      p.swingHand(Hand.MAIN_HAND);
+                  }
+              }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/java/dev/priv/client/modules/Velocity.java')"
+          cat > 'src/main/java/dev/priv/client/modules/Velocity.java' <<'PCEOF'
+          package dev.priv.client.modules;
+
+          import dev.priv.client.Module;
+
+          /** Cancels knockback; logic lives in VelocityMixin. */
+          public class Velocity extends Module {
+              public Velocity() { super("Velocity"); }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/resources/assets/privateclient/lang/en_us.json')"
+          cat > 'src/main/resources/assets/privateclient/lang/en_us.json' <<'PCEOF'
+          { "key.privateclient.gui": "Open GUI", "key.category.privateclient.main": "PrivateClient" }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/resources/fabric.mod.json')"
+          cat > 'src/main/resources/fabric.mod.json' <<'PCEOF'
+          {
+            "schemaVersion": 1,
+            "id": "privateclient",
+            "version": "${version}",
+            "name": "PrivateClient",
+            "description": "Test utility client for private/own servers.",
+            "environment": "client",
+            "entrypoints": { "client": ["dev.priv.client.PrivateClient"] },
+            "mixins": ["privateclient.mixins.json"],
+            "depends": { "fabricloader": ">=0.18.0", "minecraft": "1.21.11", "java": ">=21", "fabric-api": "*" }
+          }
+          PCEOF
+          mkdir -p "$(dirname 'src/main/resources/privateclient.mixins.json')"
+          cat > 'src/main/resources/privateclient.mixins.json' <<'PCEOF'
+          {
+            "required": true,
+            "package": "dev.priv.client.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["VelocityMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          PCEOF
+
       - name: Build
         run: gradle build --no-daemon
 
       - name: Drop sources jar
-        run: rm -f build/libs/*-sources.jar
+        run: rm -f build/libs/*-sources.jar build/libs/*-dev.jar
 
       - uses: actions/upload-artifact@v4
         with:
@@ -40,4 +448,3 @@ jobs:
           tag_name: v${{ github.run_number }}
           name: PrivateClient v${{ github.run_number }}
           files: build/libs/*.jar
-          generate_release_notes: true

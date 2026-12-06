@@ -269,13 +269,14 @@ jobs:
                       BlockPos origin = t.getBlockPos(), bestPos = null;
                       double bestScore = -1e9;
                       int r = (int) Math.ceil(placeRange);
+                      Vec3d tPos = new Vec3d(t.getX(), t.getY(), t.getZ());
                       for (int x = -r; x <= r; x++) for (int y = -3; y <= 1; y++) for (int z = -r; z <= r; z++) {
                           BlockPos b = origin.add(x, y, z);
                           var s = mc.world.getBlockState(b);
                           if (!(s.isOf(Blocks.OBSIDIAN) || s.isOf(Blocks.BEDROCK))) continue;
                           if (!mc.world.isAir(b.up()) || !mc.world.isAir(b.up(2))) continue;
                           Vec3d c = Vec3d.ofCenter(b).add(0, 1, 0);
-                          double self = p.getEyePos().distanceTo(c), tgt = t.getPos().distanceTo(c);
+                          double self = p.getEyePos().distanceTo(c), tgt = tPos.distanceTo(c);
                           if (self > placeRange || self < minSelfDist || tgt > 6) continue;
                           if (!mc.world.getEntitiesByClass(EndCrystalEntity.class, new Box(b.up()), e -> true).isEmpty()) continue;
                           double score = self - tgt; // far from me, close to target
